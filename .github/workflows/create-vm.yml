@@ -101,7 +101,18 @@ jobs:
           echo "--- list with --debug (shows the raw request/response) ---"
           oci compute instance list --compartment-id "$COMPARTMENT_ID" --debug > /tmp/instances-debug.json 2> /tmp/list-debug.log
           echo "list-debug rc=$? bytes=$(wc -c < /tmp/instances-debug.json)"
+          head -c 500 /tmp/instances-debug.json; echo
           tail -n 60 /tmp/list-debug.log
+          echo "--- SDK list test (ground truth, bypasses the CLI) ---"
+          python3 - <<PYEOF
+          import oci
+          config = oci.config.from_file('/home/runner/.oci/config')
+          client = oci.core.ComputeClient(config)
+          resp = client.list_instances(compartment_id="$COMPARTMENT_ID")
+          print("sdk list status:", resp.status, "count:", len(resp.data))
+          for i in resp.data:
+              print(" -", i.display_name, i.shape, i.lifecycle_state)
+          PYEOF
           set -e
 
           # --- Guard: do not launch if an A1.Flex instance already exists ---
@@ -109,7 +120,11 @@ jobs:
           # empty or invalid response must fail with the real OCI error,
           # not with a python JSON traceback.
           set +e
-          oci compute instance list --compartment-id "$COMPARTMENT_ID" > /tmp/instances.json 2> /tmp/oci-list.err
+          # NOTE: plain `oci compute instance list` returns empty stdout
+          # (exit 0) on this runner's oci-cli 3.97.1 / Python 3.14, while
+          # the same call with --debug returns the real JSON. Use --debug
+          # and keep its stderr out of the JSON file.
+          oci compute instance list --compartment-id "$COMPARTMENT_ID" --debug > /tmp/instances.json 2> /tmp/oci-list.err
           LIST_RC=$?
           set -e
           if [ "$LIST_RC" -ne 0 ]; then
@@ -138,8 +153,8 @@ jobs:
             exit 0
           fi
 
-          # Launch VM
-          OCI_OUTPUT=$(oci compute instance launch \
+          # Launch VM (same --debug quirk as the list call above)
+          OCI_OUTPUT=$(oci compute instance launch --debug \
             --compartment-id "$COMPARTMENT_ID" \
             --availability-domain "$AD_NAME" \
             --shape "VM.Standard.A1.Flex" \
