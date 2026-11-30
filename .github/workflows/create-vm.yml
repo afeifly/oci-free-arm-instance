@@ -62,9 +62,16 @@ jobs:
 
       - name: Setup OCI CLI and Try to Create VM
         id: create_vm
-        continue-on-error: true
         run: |
           set -o pipefail
+
+          # Fail loudly (not via a cryptic oci error) if the API key secret
+          # is missing. No continue-on-error on this step: a real error
+          # must show as a failed run, not a green one.
+          if [ -z "$OCI_CLI_KEY_CONTENT" ]; then
+            echo "ERROR: secret OCI_CLI_KEY_CONTENT is not set. Add the API private key (.pem contents) as a repository secret, then re-run."
+            exit 1
+          fi
 
           # Install OCI CLI
           pip install oci-cli
