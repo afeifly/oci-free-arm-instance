@@ -18,7 +18,7 @@ name: Try to Create OCI VM
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 env:
