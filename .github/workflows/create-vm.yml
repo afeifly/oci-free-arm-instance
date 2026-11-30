@@ -1,4 +1,7 @@
 # OCI Always Free Arm (A1.Flex) VM Creator
+# 2026-11-30: schedule re-registration touch (no functional change) —
+# GitHub never fired a scheduled run, so this commit forces the scheduler
+# to re-read the cron below.
 # Source: maoucodes/oci-free-arm-instance (fork of heykapil/oci-free-arm-instance),
 # restored from commit 8be6675f — the fork's latest commit deleted this file.
 #
