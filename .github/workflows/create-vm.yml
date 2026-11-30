@@ -98,6 +98,10 @@ jobs:
           echo "user-get rc=$? bytes=$(wc -c < /tmp/user.json)"
           head -c 600 /tmp/user.json; echo
           cat /tmp/user.err
+          echo "--- list with --debug (shows the raw request/response) ---"
+          oci compute instance list --compartment-id "$COMPARTMENT_ID" --debug > /tmp/instances-debug.json 2> /tmp/list-debug.log
+          echo "list-debug rc=$? bytes=$(wc -c < /tmp/instances-debug.json)"
+          tail -n 60 /tmp/list-debug.log
           set -e
 
           # --- Guard: do not launch if an A1.Flex instance already exists ---
