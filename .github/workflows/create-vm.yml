@@ -90,12 +90,22 @@ jobs:
 
           echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
 
+          # --- Diagnostics: confirm the CLI and the auth actually work ---
+          which oci
+          oci --version
+          set +e
+          oci iam user get --user-id "$OCI_CLI_USER" > /tmp/user.json 2> /tmp/user.err
+          echo "user-get rc=$? bytes=$(wc -c < /tmp/user.json)"
+          head -c 600 /tmp/user.json; echo
+          cat /tmp/user.err
+          set -e
+
           # --- Guard: do not launch if an A1.Flex instance already exists ---
           # Capture the list call's exit code and stderr explicitly: an
           # empty or invalid response must fail with the real OCI error,
           # not with a python JSON traceback.
           set +e
-          oci compute instance list --compartment-id "$COMPARTMENT_ID" --all > /tmp/instances.json 2> /tmp/oci-list.err
+          oci compute instance list --compartment-id "$COMPARTMENT_ID" > /tmp/instances.json 2> /tmp/oci-list.err
           LIST_RC=$?
           set -e
           if [ "$LIST_RC" -ne 0 ]; then
