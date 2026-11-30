@@ -1,0 +1,143 @@
+# OCI Always Free Arm (A1.Flex) VM Creator
+# Source: maoucodes/oci-free-arm-instance (fork of heykapil/oci-free-arm-instance),
+# restored from commit 8be6675f — the fork's latest commit deleted this file.
+#
+# Changes vs. the original:
+#   1. NO hardcoded region / image / subnet / AD. Everything account-specific
+#      comes from GitHub Secrets (see SETUP.md), so the same file works for
+#      any home region (Singapore, Tokyo, Mumbai, ...).
+#   2. Added a pre-flight guard: if an A1.Flex instance already exists in the
+#      compartment (RUNNING / PROVISIONING / STOPPED, ...), the run exits
+#      without launching another one. This is a safety net for the
+#      "disable the workflow after success" step — duplicates cost quota.
+#   3. Discord notification is skipped when no webhook secret is set.
+#   4. Shape / boot size / instance name are env vars at the top of the file.
+#      Defaults are the Always Free maximum: 4 OCPUs / 24 GB / 100 GB boot.
+#      Stay inside these free limits or Oracle will charge you.
+name: Try to Create OCI VM
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+env:
+  SUPPRESS_LABEL_WARNING: true
+
+  # --- VM shape (Ethan's choice, 2026-11-30: 1 OCPU / 6 GB, Osaka) ---
+  # Always Free allows up to 4 OCPUs / 24 GB total; 1 / 6 leaves room.
+  SHAPE_OCPUS: "1"
+  SHAPE_MEMORY_GBS: "6"
+  BOOT_VOLUME_SIZE_GBS: "100"
+  INSTANCE_DISPLAY_NAME: "oci-arm-free"
+
+  # --- Everything below comes from GitHub Secrets (no real values here) ---
+  OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+  AD_NAME: ${{ secrets.OCI_AD_NAME }}
+  IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+  SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+  COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cache pip packages
+        id: cache-pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.local
+          key: ${{ runner.os }}-pip-oci-cli-v1
+
+      - name: Add OCI CLI to path
+        run: echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Setup OCI CLI and Try to Create VM
+        id: create_vm
+        continue-on-error: true
+        run: |
+          set -o pipefail
+
+          # Install OCI CLI
+          pip install oci-cli
+
+          # Write API key + config
+          mkdir -p /home/runner/.oci
+          echo "${{ secrets.OCI_CLI_KEY_CONTENT }}" > /home/runner/.oci/oci_api_key.pem
+          chmod 600 /home/runner/.oci/oci_api_key.pem
+
+          echo "[DEFAULT]" > /home/runner/.oci/config
+          echo "user=${{ secrets.OCI_CLI_USER }}" >> /home/runner/.oci/config
+          echo "tenancy=${{ secrets.OCI_CLI_TENANCY }}" >> /home/runner/.oci/config
+          echo "fingerprint=${{ secrets.OCI_CLI_FINGERPRINT }}" >> /home/runner/.oci/config
+          echo "key_file=/home/runner/.oci/oci_api_key.pem" >> /home/runner/.oci/config
+          echo "region=${{ env.OCI_CLI_REGION }}" >> /home/runner/.oci/config
+
+          echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
+
+          # --- Guard: do not launch if an A1.Flex instance already exists ---
+          oci compute instance list --compartment-id "$COMPARTMENT_ID" --all > /tmp/instances.json
+          EXISTING=$(python3 -c "
+          import json
+          data = json.load(open('/tmp/instances.json')).get('data', [])
+          live = [i for i in data
+                  if i.get('shape') == 'VM.Standard.A1.Flex'
+                  and i.get('lifecycle-state') not in ('TERMINATED', 'TERMINATING')]
+          print(len(live))
+          ")
+          if [ "$EXISTING" != "0" ]; then
+            echo "An A1.Flex instance already exists ($EXISTING). Skipping launch — disable this workflow."
+            echo "log_data<<EOF" >> $GITHUB_OUTPUT
+            echo "Already exists: $EXISTING A1.Flex instance(s). No new VM launched." >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Launch VM
+          OCI_OUTPUT=$(oci compute instance launch \
+            --compartment-id "$COMPARTMENT_ID" \
+            --availability-domain "$AD_NAME" \
+            --shape "VM.Standard.A1.Flex" \
+            --shape-config "{\"ocpus\":$SHAPE_OCPUS,\"memoryInGBs\":$SHAPE_MEMORY_GBS}" \
+            --subnet-id "$SUBNET_ID" \
+            --image-id "$IMAGE_ID" \
+            --ssh-authorized-keys-file "/home/runner/my_ssh_key.pub" \
+            --assign-public-ip true \
+            --display-name "$INSTANCE_DISPLAY_NAME" \
+            --boot-volume-size-in-gbs "$BOOT_VOLUME_SIZE_GBS" 2>&1 || true)
+
+          echo "log_data<<EOF" >> $GITHUB_OUTPUT
+          echo "$OCI_OUTPUT" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          # --- SMART CHECK LOGIC ---
+          if echo "$OCI_OUTPUT" | grep -q '"lifecycle-state": "PROVISIONING"'; then
+            echo "✅ VICTORY! VM is being created."
+            exit 0
+          elif echo "$OCI_OUTPUT" | grep -q 'Out of host capacity'; then
+            echo "⚠️  Oracle is full (Capacity Error). This is expected. Retrying next time..."
+            exit 0
+          else
+            echo "❌ Real Error Detected. Failing the workflow."
+            exit 1
+          fi
+
+      - name: Send Discord Notification
+        if: always() && secrets.DISCORD_WEBHOOK_URL != ''
+        uses: sarisia/actions-status-discord@v1.15.4
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          color: ${{ steps.create_vm.outcome == 'success' && '0x28a745' || '0xdc3545' }}
+          title: "OCI Bot Status"
+          description: |
+            **Result:**
+            ${{ contains(steps.create_vm.outputs.log_data, 'Out of host capacity') && '⏳ Waiting for Capacity...' || contains(steps.create_vm.outputs.log_data, 'PROVISIONING') && '🚀 VM CREATED! DISABLE WORKFLOW!' || contains(steps.create_vm.outputs.log_data, 'Already exists') && '✅ VM already exists — disable workflow' || '❌ Error' }}
+
+            **Details:**
+            ```json
+            ${{ steps.create_vm.outputs.log_data }}
+            ```
