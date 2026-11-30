@@ -91,7 +91,23 @@ jobs:
           echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
 
           # --- Guard: do not launch if an A1.Flex instance already exists ---
-          oci compute instance list --compartment-id "$COMPARTMENT_ID" --all > /tmp/instances.json
+          # Capture the list call's exit code and stderr explicitly: an
+          # empty or invalid response must fail with the real OCI error,
+          # not with a python JSON traceback.
+          set +e
+          oci compute instance list --compartment-id "$COMPARTMENT_ID" --all > /tmp/instances.json 2> /tmp/oci-list.err
+          LIST_RC=$?
+          set -e
+          if [ "$LIST_RC" -ne 0 ]; then
+            echo "ERROR: 'oci compute instance list' failed (exit $LIST_RC). Check the API key, fingerprint, user, tenancy and region:"
+            cat /tmp/oci-list.err
+            exit 1
+          fi
+          if [ ! -s /tmp/instances.json ]; then
+            echo "ERROR: 'oci compute instance list' returned empty output (exit 0). stderr was:"
+            cat /tmp/oci-list.err
+            exit 1
+          fi
           EXISTING=$(python3 -c "
           import json
           data = json.load(open('/tmp/instances.json')).get('data', [])
