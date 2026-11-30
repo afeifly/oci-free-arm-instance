@@ -11,8 +11,8 @@
 #      any home region (Singapore, Tokyo, Mumbai, ...).
 #   2. Added a pre-flight guard: if an A1.Flex instance already exists in the
 #      compartment (RUNNING / PROVISIONING / STOPPED, ...), the run exits
-#      without launching another one. This is a safety net for the
-#      "disable the workflow after success" step — duplicates cost quota.
+#      without launching another one. Duplicates cost quota, so the guard
+#      is the safety net behind the auto-disable step (see note 6).
 #   3. Discord notification is skipped when no webhook secret is set.
 #   4. Shape / boot size / instance name are env vars at the top of the file.
 #      Defaults are the Always Free maximum: 4 OCPUs / 24 GB / 100 GB boot.
@@ -22,6 +22,11 @@
 #      list call returns zero items, so the CLI cannot be trusted for the
 #      guard. The SDK returns the real result either way (verified
 #      2026-11-30: SDK list returned status 200, count 0).
+#   6. Auto-disable (added 2026-11-30 at Ethan's request): when a run ends
+#      with a VM ready — either freshly PROVISIONING or already existing —
+#      a step disables this workflow via the GitHub API (job permission
+#      `actions: write`), so no more 30-min retries. Capacity errors do
+#      NOT disable it; the retry loop keeps going.
 name: Try to Create OCI VM
 
 on:
@@ -53,6 +58,10 @@ env:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    # Needed so the auto-disable step can turn this workflow off
+    # via the GitHub API once a VM is ready.
+    permissions:
+      actions: write
     # secrets cannot be read in `if:` expressions, so expose the webhook
     # through env and test env there instead.
     env:
@@ -114,6 +123,14 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
                   fh.write("log_data<<EOF\n" + text + "\nEOF\n")
 
+          def set_vm_ready(value):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("vm_ready=" + ("true" if value else "false") + "\n")
+
+          # Default: not ready. Set to true only when a VM exists or was
+          # just launched; capacity errors and failures leave it false.
+          set_vm_ready(False)
+
           comp = os.environ["COMPARTMENT_ID"]
           with open("/home/runner/my_ssh_key.pub") as fh:
               pubkey = fh.read().strip()
@@ -131,8 +148,9 @@ jobs:
               print(" -", i.display_name, i.lifecycle_state, i.id)
           if live:
               msg = "Already exists: %d A1.Flex instance(s). No new VM launched." % len(live)
-              print(msg + " Disable this workflow.")
+              print(msg + " Workflow will disable itself.")
               set_output(msg)
+              set_vm_ready(True)
               sys.exit(0)
 
           # --- Launch ---
@@ -159,6 +177,7 @@ jobs:
               set_output("Launch failed: " + (e.message or ""))
               if "Out of host capacity" in (e.message or ""):
                   print("Oracle is full (Capacity Error). This is expected. Retrying next time...")
+                  set_vm_ready(False)
                   sys.exit(0)
               sys.exit(1)
 
@@ -181,8 +200,24 @@ jobs:
               print("Could not fetch public IP (non-fatal):", e)
           print("VICTORY! VM is being created. " + summary)
           set_output(summary)
+          set_vm_ready(True)
           sys.exit(0)
           PYEOF
+
+      - name: Disable this workflow (VM ready)
+        if: steps.create_vm.outputs.vm_ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/create-vm.yml/disable")
+          if [ "$code" = "204" ]; then
+            echo "Workflow disabled (HTTP 204) — no more scheduled retries."
+          else
+            echo "WARNING: disable returned HTTP $code — please disable the workflow manually in the Actions tab."
+          fi
 
       - name: Send Discord Notification
         if: always() && env.DISCORD_WEBHOOK_URL != ''
@@ -193,7 +228,7 @@ jobs:
           title: "OCI Bot Status"
           description: |
             **Result:**
-            ${{ contains(steps.create_vm.outputs.log_data, 'Out of host capacity') && '⏳ Waiting for Capacity...' || contains(steps.create_vm.outputs.log_data, 'PROVISIONING') && '🚀 VM CREATED! DISABLE WORKFLOW!' || contains(steps.create_vm.outputs.log_data, 'Already exists') && '✅ VM already exists — disable workflow' || '❌ Error' }}
+            ${{ contains(steps.create_vm.outputs.log_data, 'Out of host capacity') && '⏳ Waiting for Capacity...' || contains(steps.create_vm.outputs.log_data, 'PROVISIONING') && '🚀 VM CREATED! Workflow disables itself.' || contains(steps.create_vm.outputs.log_data, 'Already exists') && '✅ VM already exists — workflow disables itself.' || '❌ Error' }}
 
             **Details:**
             ```json
