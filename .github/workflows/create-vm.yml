@@ -14,6 +14,11 @@
 #   4. Shape / boot size / instance name are env vars at the top of the file.
 #      Defaults are the Always Free maximum: 4 OCPUs / 24 GB / 100 GB boot.
 #      Stay inside these free limits or Oracle will charge you.
+#   5. Guard + launch use the Python OCI SDK, NOT the `oci` CLI:
+#      oci-cli 3.97.1 on the GitHub runner prints NOTHING (exit 0) when a
+#      list call returns zero items, so the CLI cannot be trusted for the
+#      guard. The SDK returns the real result either way (verified
+#      2026-11-30: SDK list returned status 200, count 0).
 name: Try to Create OCI VM
 
 on:
@@ -60,7 +65,7 @@ jobs:
       - name: Add OCI CLI to path
         run: echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Setup OCI CLI and Try to Create VM
+      - name: Setup OCI SDK and Try to Create VM
         id: create_vm
         run: |
           set -o pipefail
@@ -73,7 +78,7 @@ jobs:
             exit 1
           fi
 
-          # Install OCI CLI
+          # Install oci-cli (brings the Python OCI SDK with it; cached)
           pip install oci-cli
 
           # Write API key + config
@@ -90,97 +95,91 @@ jobs:
 
           echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
 
-          # --- Diagnostics: confirm the CLI and the auth actually work ---
-          which oci
-          oci --version
-          set +e
-          oci iam user get --user-id "$OCI_CLI_USER" > /tmp/user.json 2> /tmp/user.err
-          echo "user-get rc=$? bytes=$(wc -c < /tmp/user.json)"
-          head -c 600 /tmp/user.json; echo
-          cat /tmp/user.err
-          echo "--- list with --debug (shows the raw request/response) ---"
-          oci compute instance list --compartment-id "$COMPARTMENT_ID" --debug > /tmp/instances-debug.json 2> /tmp/list-debug.log
-          echo "list-debug rc=$? bytes=$(wc -c < /tmp/instances-debug.json)"
-          head -c 500 /tmp/instances-debug.json; echo
-          tail -n 60 /tmp/list-debug.log
-          echo "--- SDK list test (ground truth, bypasses the CLI) ---"
-          python3 - <<PYEOF
+          # Guard + launch via the Python SDK (see header note 5).
+          python3 - <<'PYEOF'
+          import os
+          import sys
           import oci
-          config = oci.config.from_file('/home/runner/.oci/config')
+          from oci.core.models import (
+              LaunchInstanceDetails,
+              LaunchInstanceShapeConfigDetails,
+              InstanceSourceViaImageDetails,
+              CreateVnicDetails,
+          )
+
+          def set_output(text):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("log_data<<EOF\n" + text + "\nEOF\n")
+
+          comp = os.environ["COMPARTMENT_ID"]
+          with open("/home/runner/my_ssh_key.pub") as fh:
+              pubkey = fh.read().strip()
+
+          config = oci.config.from_file("/home/runner/.oci/config")
           client = oci.core.ComputeClient(config)
-          resp = client.list_instances(compartment_id="$COMPARTMENT_ID")
-          print("sdk list status:", resp.status, "count:", len(resp.data))
-          for i in resp.data:
-              print(" -", i.display_name, i.shape, i.lifecycle_state)
-          PYEOF
-          set -e
 
           # --- Guard: do not launch if an A1.Flex instance already exists ---
-          # Capture the list call's exit code and stderr explicitly: an
-          # empty or invalid response must fail with the real OCI error,
-          # not with a python JSON traceback.
-          set +e
-          # NOTE: plain `oci compute instance list` returns empty stdout
-          # (exit 0) on this runner's oci-cli 3.97.1 / Python 3.14, while
-          # the same call with --debug returns the real JSON. Use --debug
-          # and keep its stderr out of the JSON file.
-          oci compute instance list --compartment-id "$COMPARTMENT_ID" --debug > /tmp/instances.json 2> /tmp/oci-list.err
-          LIST_RC=$?
-          set -e
-          if [ "$LIST_RC" -ne 0 ]; then
-            echo "ERROR: 'oci compute instance list' failed (exit $LIST_RC). Check the API key, fingerprint, user, tenancy and region:"
-            cat /tmp/oci-list.err
-            exit 1
-          fi
-          if [ ! -s /tmp/instances.json ]; then
-            echo "ERROR: 'oci compute instance list' returned empty output (exit 0). stderr was:"
-            cat /tmp/oci-list.err
-            exit 1
-          fi
-          EXISTING=$(python3 -c "
-          import json
-          data = json.load(open('/tmp/instances.json')).get('data', [])
-          live = [i for i in data
-                  if i.get('shape') == 'VM.Standard.A1.Flex'
-                  and i.get('lifecycle-state') not in ('TERMINATED', 'TERMINATING')]
-          print(len(live))
-          ")
-          if [ "$EXISTING" != "0" ]; then
-            echo "An A1.Flex instance already exists ($EXISTING). Skipping launch — disable this workflow."
-            echo "log_data<<EOF" >> $GITHUB_OUTPUT
-            echo "Already exists: $EXISTING A1.Flex instance(s). No new VM launched." >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
-            exit 0
-          fi
+          resp = client.list_instances(compartment_id=comp, limit=1000)
+          live = [i for i in resp.data
+                  if i.shape == "VM.Standard.A1.Flex"
+                  and i.lifecycle_state not in ("TERMINATED", "TERMINATING")]
+          print("Existing A1.Flex instances:", len(live))
+          for i in live:
+              print(" -", i.display_name, i.lifecycle_state, i.id)
+          if live:
+              msg = "Already exists: %d A1.Flex instance(s). No new VM launched." % len(live)
+              print(msg + " Disable this workflow.")
+              set_output(msg)
+              sys.exit(0)
 
-          # Launch VM (same --debug quirk as the list call above)
-          OCI_OUTPUT=$(oci compute instance launch --debug \
-            --compartment-id "$COMPARTMENT_ID" \
-            --availability-domain "$AD_NAME" \
-            --shape "VM.Standard.A1.Flex" \
-            --shape-config "{\"ocpus\":$SHAPE_OCPUS,\"memoryInGBs\":$SHAPE_MEMORY_GBS}" \
-            --subnet-id "$SUBNET_ID" \
-            --image-id "$IMAGE_ID" \
-            --ssh-authorized-keys-file "/home/runner/my_ssh_key.pub" \
-            --assign-public-ip true \
-            --display-name "$INSTANCE_DISPLAY_NAME" \
-            --boot-volume-size-in-gbs "$BOOT_VOLUME_SIZE_GBS" 2>&1 || true)
+          # --- Launch ---
+          details = LaunchInstanceDetails(
+              compartment_id=comp,
+              availability_domain=os.environ["AD_NAME"],
+              shape="VM.Standard.A1.Flex",
+              shape_config=LaunchInstanceShapeConfigDetails(
+                  ocpus=int(os.environ["SHAPE_OCPUS"]),
+                  memory_in_gbs=int(os.environ["SHAPE_MEMORY_GBS"])),
+              source_details=InstanceSourceViaImageDetails(
+                  image_id=os.environ["IMAGE_ID"],
+                  boot_volume_size_in_gbs=int(os.environ["BOOT_VOLUME_SIZE_GBS"])),
+              create_vnic_details=CreateVnicDetails(
+                  subnet_id=os.environ["SUBNET_ID"],
+                  assign_public_ip=True),
+              metadata={"ssh_authorized_keys": pubkey},
+              display_name=os.environ["INSTANCE_DISPLAY_NAME"],
+          )
+          try:
+              launch = client.launch_instance(details)
+          except oci.exceptions.ServiceError as e:
+              print("Launch failed:", e.status, e.code, e.message)
+              set_output("Launch failed: " + (e.message or ""))
+              if "Out of host capacity" in (e.message or ""):
+                  print("Oracle is full (Capacity Error). This is expected. Retrying next time...")
+                  sys.exit(0)
+              sys.exit(1)
 
-          echo "log_data<<EOF" >> $GITHUB_OUTPUT
-          echo "$OCI_OUTPUT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          inst = launch.data
+          print("Launch returned lifecycle-state:", inst.lifecycle_state)
+          if inst.lifecycle_state != "PROVISIONING":
+              set_output("Unexpected lifecycle-state: " + str(inst.lifecycle_state))
+              print("Unexpected lifecycle-state, failing.")
+              sys.exit(1)
 
-          # --- SMART CHECK LOGIC ---
-          if echo "$OCI_OUTPUT" | grep -q '"lifecycle-state": "PROVISIONING"'; then
-            echo "✅ VICTORY! VM is being created."
-            exit 0
-          elif echo "$OCI_OUTPUT" | grep -q 'Out of host capacity'; then
-            echo "⚠️  Oracle is full (Capacity Error). This is expected. Retrying next time..."
-            exit 0
-          else
-            echo "❌ Real Error Detected. Failing the workflow."
-            exit 1
-          fi
+          # Fetch the public IP for the report (non-fatal if it fails).
+          summary = "PROVISIONING instance %s (%s)" % (inst.display_name, inst.id)
+          try:
+              atts = client.list_vnic_attachments(compartment_id=comp, instance_id=inst.id).data
+              if atts:
+                  vnic = client.get_vnic(atts[0].vnic_id).data
+                  if vnic.public_ip:
+                      summary += " public-ip " + vnic.public_ip
+          except Exception as e:
+              print("Could not fetch public IP (non-fatal):", e)
+          print("VICTORY! VM is being created. " + summary)
+          set_output(summary)
+          sys.exit(0)
+          PYEOF
 
       - name: Send Discord Notification
         if: always() && env.DISCORD_WEBHOOK_URL != ''
